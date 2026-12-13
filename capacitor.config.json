@@ -1,0 +1,9 @@
+{
+  "appId": "com.k4nt3r0.moonwalkrush3d",
+  "appName": "Moonwalk Rush 3D",
+  "webDir": "www",
+  "android": {
+    "backgroundColor": "#050816",
+    "allowMixedContent": false
+  }
+}
