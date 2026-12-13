@@ -1,1 +1,555 @@
+name: Fabricar App Moonwalk Rush 3D
 
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar codigo del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Preparar entorno web, Three.js offline y Capacitor 6 + AdMob 6
+        env:
+          ADMOB_BANNER_ID: ${{ secrets.ADMOB_BANNER_ID }}
+          ADMOB_INTERSTITIAL_ID: ${{ secrets.ADMOB_INTERSTITIAL_ID }}
+          ADMOB_REWARDED_ID: ${{ secrets.ADMOB_REWARDED_ID }}
+        run: |
+          mkdir -p www/libs
+          cp index.html privacidad.html manifest.json sw.js icon.svg app-ads.txt www/ 2>/dev/null || true
+
+          # Descargar Three.js r128 en local para arranque offline-first instantaneo (0 fallos sin red)
+          if [ ! -f www/libs/three.min.js ]; then
+            curl -fsSL https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js -o www/libs/three.min.js \
+              || curl -fsSL https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js -o www/libs/three.min.js \
+              || curl -fsSL https://unpkg.com/three@0.128.0/build/three.min.js -o www/libs/three.min.js
+          fi
+
+          # Inyectar IDs reales de unidades AdMob desde GitHub Secrets si estan configurados
+          python3 - << 'PYCFG'
+          import os, json
+          cfg = {
+              "bannerId": os.environ.get("ADMOB_BANNER_ID", "").strip(),
+              "interstitialId": os.environ.get("ADMOB_INTERSTITIAL_ID", "").strip(),
+              "rewardedId": os.environ.get("ADMOB_REWARDED_ID", "").strip(),
+              "isTesting": False
+          }
+          with open("www/admob-config.js", "w", encoding="utf-8") as f:
+              f.write("window.MOONWALK_ADMOB_CONFIG = " + json.dumps(cfg) + ";\n")
+          PYCFG
+
+          if [ ! -f package.json ]; then
+            npm init -y
+          fi
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/app@6 @capacitor-community/admob@6
+
+          echo '{"appId":"com.k4nt3r0.moonwalkrush3d","appName":"Moonwalk Rush 3D","webDir":"www","android":{"backgroundColor":"#050816","allowMixedContent":false}}' > capacitor.config.json
+
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Generar iconos adaptativos comprimidos y splash ligero P90 (sharp)
+        run: |
+          npm install sharp
+          cat << 'EOF' > inject-icons.js
+          const fs = require('fs');
+          const path = require('path');
+          const sharp = require('sharp');
+
+          async function run() {
+            const src = ['icon.png', 'icon.jpg', 'icon.svg'].find(f => fs.existsSync(f));
+            if (!src) {
+              console.warn('No se encontro icon.svg/icon.png; usando iconos por defecto.');
+              return;
+            }
+
+            const master = await sharp(src).resize(1024, 1024, { fit: 'cover' }).png().toBuffer();
+            const resDir = 'android/app/src/main/res';
+
+            for (const d of ['drawable-anydpi-v24', 'mipmap-anydpi-v26']) {
+              const p = path.join(resDir, d);
+              if (fs.existsSync(p)) fs.rmSync(p, { recursive: true, force: true });
+            }
+
+            const anyDpi = path.join(resDir, 'mipmap-anydpi-v26');
+            fs.mkdirSync(anyDpi, { recursive: true });
+            const adaptiveXml = '<?xml version="1.0" encoding="utf-8"?><adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@color/ic_launcher_background"/><foreground android:drawable="@mipmap/ic_launcher_foreground"/></adaptive-icon>';
+            fs.writeFileSync(path.join(anyDpi, 'ic_launcher.xml'), adaptiveXml);
+            fs.writeFileSync(path.join(anyDpi, 'ic_launcher_round.xml'), adaptiveXml);
+
+            const valuesDir = path.join(resDir, 'values');
+            fs.mkdirSync(valuesDir, { recursive: true });
+            fs.writeFileSync(
+              path.join(valuesDir, 'ic_launcher_background.xml'),
+              '<?xml version="1.0" encoding="utf-8"?><resources><color name="ic_launcher_background">#050816</color></resources>'
+            );
+
+            const mipmaps = [
+              { folder: 'mipmap-mdpi', size: 48, fg: 108 },
+              { folder: 'mipmap-hdpi', size: 72, fg: 162 },
+              { folder: 'mipmap-xhdpi', size: 96, fg: 216 },
+              { folder: 'mipmap-xxhdpi', size: 144, fg: 324 },
+              { folder: 'mipmap-xxxhdpi', size: 192, fg: 432 }
+            ];
+
+            for (const m of mipmaps) {
+              const dir = path.join(resDir, m.folder);
+              fs.mkdirSync(dir, { recursive: true });
+              await sharp(master).resize(m.size, m.size).png({ compressionLevel: 9 }).toFile(path.join(dir, 'ic_launcher.png'));
+              await sharp(master).resize(m.size, m.size).png({ compressionLevel: 9 }).toFile(path.join(dir, 'ic_launcher_round.png'));
+              const inner = Math.round(m.fg * 0.72);
+              const innerBuf = await sharp(master).resize(inner, inner).png().toBuffer();
+              await sharp({ create: { width: m.fg, height: m.fg, channels: 4, background: { r: 5, g: 8, b: 22, alpha: 1 } } })
+                .composite([{ input: innerBuf, gravity: 'center' }])
+                .png({ compressionLevel: 9 })
+                .toFile(path.join(dir, 'ic_launcher_foreground.png'));
+            }
+
+            // Eliminar splash.png pesados redundantes y dejar un unico splash horizontal ligero (1280x720 indexado) para P90
+            for (const sub of fs.readdirSync(resDir)) {
+              if (sub.startsWith('drawable-')) {
+                const oldSplash = path.join(resDir, sub, 'splash.png');
+                if (fs.existsSync(oldSplash)) fs.rmSync(oldSplash, { force: true });
+              }
+            }
+            const drawableDir = path.join(resDir, 'drawable');
+            fs.mkdirSync(drawableDir, { recursive: true });
+            const splashIcon = await sharp(master).resize(280, 280).png().toBuffer();
+            await sharp({ create: { width: 1280, height: 720, channels: 4, background: { r: 5, g: 8, b: 22, alpha: 1 } } })
+              .composite([{ input: splashIcon, gravity: 'center' }])
+              .png({ compressionLevel: 9, palette: true })
+              .toFile(path.join(drawableDir, 'splash.png'));
+          }
+          run().catch(e => { console.error(e); process.exit(1); });
+          EOF
+          node inject-icons.js
+
+      - name: Inyectar MainActivity nativo (Edge-to-Edge, Ciclo de Vida P90 y Puente Haptico)
+        run: |
+          mkdir -p android/app/src/main/java/com/k4nt3r0/moonwalkrush3d
+          cat << 'EOF' > android/app/src/main/java/com/k4nt3r0/moonwalkrush3d/MainActivity.java
+          package com.k4nt3r0.moonwalkrush3d;
+
+          import android.content.ComponentCallbacks2;
+          import android.content.Context;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.view.View;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+
+              private void enableImmersiveMode() {
+                  try {
+                      WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+                      View decor = getWindow().getDecorView();
+                      WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(getWindow(), decor);
+                      if (controller != null) {
+                          controller.setSystemBarsBehavior(
+                              WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                          );
+                          controller.hide(WindowInsetsCompat.Type.systemBars());
+                      }
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              private void evalJsSafe(final String js) {
+                  try {
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          final WebView wv = getBridge().getWebView();
+                          wv.post(new Runnable() {
+                              @Override
+                              public void run() {
+                                  try {
+                                      wv.evaluateJavascript(js, null);
+                                  } catch (Throwable ignored) {
+                                  }
+                              }
+                          });
+                      }
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  enableImmersiveMode();
+                  try {
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          getBridge().getWebView().addJavascriptInterface(new AndroidBridge(this), "AndroidBridge");
+                      }
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      enableImmersiveMode();
+                  }
+              }
+
+              @Override
+              public void onPause() {
+                  evalJsSafe("if(window.__onNativePause){window.__onNativePause();}");
+                  super.onPause();
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  enableImmersiveMode();
+                  evalJsSafe("if(window.__onNativeResume){window.__onNativeResume();}");
+              }
+
+              @Override
+              public void onTrimMemory(int level) {
+                  super.onTrimMemory(level);
+                  if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                      evalJsSafe("if(window.__onNativeTrimMemory){window.__onNativeTrimMemory();}");
+                  }
+              }
+
+              public static class AndroidBridge {
+                  private final Context ctx;
+
+                  public AndroidBridge(Context ctx) {
+                      this.ctx = ctx.getApplicationContext();
+                  }
+
+                  @JavascriptInterface
+                  public void vibrate(int ms) {
+                      try {
+                          int dur = Math.max(8, Math.min(ms, 80));
+                          Vibrator v = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+                          if (v == null || !v.hasVibrator()) return;
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              v.vibrate(VibrationEffect.createOneShot(dur, VibrationEffect.DEFAULT_AMPLITUDE));
+                          } else {
+                              v.vibrate(dur);
+                          }
+                      } catch (Throwable ignored) {
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public String getPlatformInfo() {
+                      return "android-capacitor6";
+                  }
+              }
+          }
+          EOF
+
+      - name: Configurar Manifest, SDK 24-36, R8 DEX, keep.xml, strings.xml y Firma Gradle
+        env:
+          ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - << 'EOF'
+          import os, re
+
+          # 1. AndroidManifest.xml (AD_ID, VIBRATE, APPLICATION_ID, sensorLandscape)
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          if os.path.exists(manifest_path):
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  content = f.read()
+
+              for perm in [
+                  "com.google.android.gms.permission.AD_ID",
+                  "android.permission.VIBRATE"
+              ]:
+                  if perm not in content:
+                      content = content.replace(
+                          "</manifest>",
+                          f'    <uses-permission android:name="{perm}" />\n</manifest>'
+                      )
+
+              if 'android:screenOrientation=' not in content:
+                  content = re.sub(
+                      r'(<activity\b[^>]*android:name="[^"]*MainActivity"[^>]*)(>)',
+                      r'\1 android:screenOrientation="sensorLandscape"\2',
+                      content,
+                      count=1
+                  )
+
+              app_id = os.environ.get("ADMOB_APP_ID", "").strip()
+              if not app_id or "~" not in app_id:
+                  # Fallback solo para evitar crash de inicio en APK de prueba local si aun no se configuro el secret ADMOB_APP_ID
+                  app_id = "ca-app-pub-3940256099942544~3347511713"
+                  print("::warning::ADMOB_APP_ID no configurado en GitHub Secrets. Configura tu App ID real de AdMob (pub-6672720525194990~XXXXXXXXXX) antes de publicar en Google Play.")
+
+              meta_tag = f'<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="{app_id}"/>'
+              if "com.google.android.gms.ads.APPLICATION_ID" not in content:
+                  content = content.replace("</application>", f'        {meta_tag}\n    </application>')
+              else:
+                  content = re.sub(
+                      r'<meta-data[^>]*android:name="com\.google\.android\.gms\.ads\.APPLICATION_ID"[^>]*/>',
+                      meta_tag,
+                      content
+                  )
+
+              with open(manifest_path, "w", encoding="utf-8") as f:
+                  f.write(content)
+
+          # 2. android/variables.gradle (SDK 24-36)
+          vars_path = "android/variables.gradle"
+          if os.path.exists(vars_path):
+              with open(vars_path, "r", encoding="utf-8") as f:
+                  v = f.read()
+              v = re.sub(r"minSdkVersion[ \t]*=[ \t]*\d+", "minSdkVersion = 24", v)
+              v = re.sub(r"compileSdkVersion[ \t]*=[ \t]*\d+", "compileSdkVersion = 36", v)
+              v = re.sub(r"targetSdkVersion[ \t]*=[ \t]*\d+", "targetSdkVersion = 36", v)
+              with open(vars_path, "w", encoding="utf-8") as f:
+                  f.write(v)
+
+          # 3. android/gradle.properties (Suprimir aviso AGP con SDK 36)
+          prop_path = "android/gradle.properties"
+          if os.path.exists(prop_path):
+              with open(prop_path, "r", encoding="utf-8") as f:
+                  props = f.read()
+              if "android.suppressUnsupportedCompileSdk" not in props:
+                  with open(prop_path, "a", encoding="utf-8") as f:
+                      f.write("\nandroid.suppressUnsupportedCompileSdk=36\n")
+
+          # 4. android/app/build.gradle (SDK 24-36, versionCode, R8 DEX, lint, signingConfigs.release en orden seguro)
+          gradle_path = "android/app/build.gradle"
+          if os.path.exists(gradle_path):
+              with open(gradle_path, "r", encoding="utf-8") as f:
+                  g = f.read()
+
+              run_num = int(os.environ.get("RUN_NUMBER", "1"))
+              new_vc = 10 + run_num
+
+              g = re.sub(r"(?m)^([ \t]*minSdk(?:Version)?[ \t]+).+$", r"\g<1>24", g)
+              g = re.sub(r"(?m)^([ \t]*compileSdk(?:Version)?[ \t]+).+$", r"\g<1>36", g)
+              g = re.sub(r"(?m)^([ \t]*targetSdk(?:Version)?[ \t]+).+$", r"\g<1>36", g)
+              g = re.sub(r"(?m)^([ \t]*versionCode[ \t]+)\d+$", rf"\g<1>{new_vc}", g)
+              g = re.sub(r'(?m)^([ \t]*versionName[ \t]+)"[^"]+"$', rf'\g<1>"1.0.{run_num}"', g)
+
+              g = g.replace(
+                  "minifyEnabled false",
+                  "minifyEnabled true\n            shrinkResources true"
+              )
+              g = g.replace(
+                  "getDefaultProguardFile('proguard-android.txt')",
+                  "getDefaultProguardFile('proguard-android-optimize.txt')"
+              )
+
+              # IMPORTANTE: Insertar signingConfig dentro de buildTypes.release ANTES de anadir signingConfigs { release { ... } }
+              if "signingConfig signingConfigs.release" not in g:
+                  g = re.sub(
+                      r"(buildTypes\s*\{\s*release\s*\{)",
+                      r"\1\n            signingConfig signingConfigs.release",
+                      g,
+                      count=1
+                  )
+
+              if "signingConfigs {" not in g:
+                  signing_and_lint = "\n".join([
+                      "    lint {",
+                      "        checkReleaseBuilds false",
+                      "        abortOnError false",
+                      "    }",
+                      "    signingConfigs {",
+                      "        release {",
+                      '            def ksPath = System.getenv("KS_PATH")',
+                      "            if (ksPath != null && file(ksPath).exists()) {",
+                      "                storeFile file(ksPath)",
+                      '                storePassword System.getenv("KS_PASS")',
+                      '                keyAlias System.getenv("K_ALIAS")',
+                      '                keyPassword System.getenv("K_PASS")',
+                      '                storeType System.getenv("KS_TYPE") ?: "PKCS12"',
+                      "            }",
+                      "        }",
+                      "    }",
+                      "    buildTypes {"
+                  ])
+                  g = g.replace("    buildTypes {", signing_and_lint, 1)
+
+              with open(gradle_path, "w", encoding="utf-8") as f:
+                  f.write(g)
+
+          # 5. android/app/proguard-rules.pro (R8 >25% sin romper Capacitor 6, @JavascriptInterface, WorkManager, AdMob ni UMP)
+          proguard_path = "android/app/proguard-rules.pro"
+          rules = [
+              "# Reglas R8 obligatorias 2027 — Moonwalk Rush 3D (Capacitor 6 + AdMob + UMP + AndroidBridge)",
+              "-dontwarn **",
+              "-ignorewarnings",
+              "-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod",
+              "-keep class com.getcapacitor.** { *; }",
+              "-keep class com.getcapacitor.annotation.** { *; }",
+              "-keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }",
+              "-keep class * extends com.getcapacitor.Plugin { *; }",
+              "-keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }",
+              "-keep class com.k4nt3r0.moonwalkrush3d.MainActivity { *; }",
+              "-keep class com.k4nt3r0.moonwalkrush3d.MainActivity$AndroidBridge { *; }",
+              "-keep class com.getcapacitor.BridgeActivity { *; }",
+              "-keep class * extends androidx.work.Worker { public <init>(android.content.Context, androidx.work.WorkerParameters); }",
+              "-keep class * extends androidx.work.ListenableWorker { public <init>(android.content.Context, androidx.work.WorkerParameters); }",
+              "-keep class com.google.android.gms.ads.** { *; }",
+              "-keep class com.getcapacitor.community.admob.** { *; }",
+              "-keep class com.google.android.ump.** { *; }"
+          ]
+          existing_pg = ""
+          if os.path.exists(proguard_path):
+              with open(proguard_path, "r", encoding="utf-8") as f:
+                  existing_pg = f.read()
+          cleaned_pg = "\n".join(
+              ln for ln in existing_pg.splitlines()
+              if ln.strip() not in ("-dontobfuscate", "-dontoptimize")
+          )
+          with open(proguard_path, "w", encoding="utf-8") as f:
+              f.write(cleaned_pg + "\n" + "\n".join(rules) + "\n")
+
+          # 6. android/app/src/main/res/raw/keep.xml (proteger splash e iconos frente a shrinkResources)
+          raw_dir = "android/app/src/main/res/raw"
+          os.makedirs(raw_dir, exist_ok=True)
+          with open(os.path.join(raw_dir, "keep.xml"), "w", encoding="utf-8") as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@drawable/splash*,@mipmap/*,@color/*" />\n')
+
+          # 7. Nombres en strings.xml (values, values-es, values-en)
+          localized_names = {
+              "values": "Moonwalk Rush 3D",
+              "values-es": "Moonwalk Rush 3D",
+              "values-en": "Moonwalk Rush 3D"
+          }
+          res_base = "android/app/src/main/res"
+          for folder, app_label in localized_names.items():
+              loc_dir = os.path.join(res_base, folder)
+              os.makedirs(loc_dir, exist_ok=True)
+              xml_content = (
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<resources>\n'
+                  f'    <string name="app_name">{app_label}</string>\n'
+                  f'    <string name="title_activity_main">{app_label}</string>\n'
+                  f'    <string name="package_name">com.k4nt3r0.moonwalkrush3d</string>\n'
+                  f'    <string name="custom_url_scheme">com.k4nt3r0.moonwalkrush3d</string>\n'
+                  '</resources>\n'
+              )
+              with open(os.path.join(loc_dir, "strings.xml"), "w", encoding="utf-8") as f:
+                  f.write(xml_content)
+          EOF
+
+      - name: Verificar firma permanente PKCS12/JKS y compilar AAB y APK
+        id: sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+        run: |
+          set +x
+          cd android
+          chmod +x gradlew
+
+          export KS_PATH="$PWD/app/release.keystore"
+          export KS_PASS="${KEYSTORE_PASSWORD:-${KEY_PASSWORD:-}}"
+          export K_PASS="${KEY_PASSWORD:-$KS_PASS}"
+          REQ_ALIAS="${KEY_ALIAS:-moonwalkrush3d}"
+
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            if [ -z "$KS_PASS" ]; then
+              echo "::error::Falta configurar KEYSTORE_PASSWORD o KEY_PASSWORD en GitHub Secrets para abrir KEYSTORE_BASE64."
+              exit 1
+            fi
+            echo "$KEYSTORE_BASE64" | tr -d ' \n\r\t' | base64 -d > "$KS_PATH"
+
+            export REQ_ALIAS
+            DETECTED_INFO=$(python3 - << 'PYEOF'
+          import os, subprocess, sys
+
+          ks = os.environ["KS_PATH"]
+          req = os.environ.get("REQ_ALIAS", "moonwalkrush3d")
+
+          for stype in ["PKCS12", "JKS"]:
+              res = subprocess.run(
+                  ["keytool", "-list", "-v", "-keystore", ks, "-storetype", stype, "-storepass:env", "KS_PASS"],
+                  capture_output=True, text=True
+              )
+              if res.returncode == 0:
+                  aliases = []
+                  for line in res.stdout.splitlines():
+                      for prefix in ["Alias name:", "Nombre de alias:"]:
+                          if line.strip().startswith(prefix):
+                              aliases.append(line.split(":", 1)[1].strip())
+                  chosen = req if req in aliases else (aliases[0] if aliases else "")
+                  if chosen:
+                      print(f"{stype}|{chosen}")
+                      sys.exit(0)
+          sys.exit(1)
+          PYEOF
+            ) || {
+              echo "::error::KEYSTORE_PASSWORD / KEY_PASSWORD no abre KEYSTORE_BASE64 o el archivo no es un Keystore PKCS12/JKS valido."
+              exit 1
+            }
+
+            export KS_TYPE="${DETECTED_INFO%%|*}"
+            export K_ALIAS="${DETECTED_INFO#*|}"
+            echo "Firma permanente verificada ($KS_TYPE). Alias detectado: $K_ALIAS"
+
+            if [ -z "$ADMOB_APP_ID" ]; then
+              echo "::warning::ADMOB_APP_ID vacio: recuerda anadir tu App ID real de AdMob en GitHub Secrets antes de subir el AAB a Produccion."
+            fi
+
+            ./gradlew bundleRelease assembleRelease
+            echo "has_aab=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Sin KEYSTORE_BASE64 en GitHub Secrets: se compila solo APK de prueba (no se genera AAB de Produccion)."
+            export KS_TYPE="PKCS12"
+            export K_ALIAS="$REQ_ALIAS"
+            TMP_PASS=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+            export KS_PASS="$TMP_PASS"
+            export K_PASS="$TMP_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -alias "$K_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass:env KS_PASS -keypass:env K_PASS \
+              -dname "CN=K4NT3R0, OU=Apps, O=Ediciones Kantero, L=Cadiz, ST=Andalucia, C=ES"
+            ./gradlew assembleRelease
+            echo "has_aab=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Subir archivo AAB firmado para Google Play
+        if: steps.sign.outputs.has_aab == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoonwalkRush3D-AAB
+          path: android/app/build/outputs/bundle/release/*.aab
+          retention-days: 3
+
+      - name: Subir archivo APK instalable para prueba en movil
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoonwalkRush3D-APK
+          path: android/app/build/outputs/apk/release/*.apk
+          retention-days: 3
