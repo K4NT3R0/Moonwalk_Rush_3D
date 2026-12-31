@@ -3,7 +3,7 @@
   "appName": "Moonwalk Rush 3D",
   "webDir": "www",
   "android": {
-    "backgroundColor": "#050816",
+    "backgroundColor": "#040714",
     "allowMixedContent": false
   }
 }

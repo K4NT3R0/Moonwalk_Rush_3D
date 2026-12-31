@@ -1,11 +1,11 @@
 {
   "name": "Moonwalk Rush 3D",
   "short_name": "Moonwalk 3D",
-  "description": "Entrena el Moonwalk en cintas 3D, renace para ampliar tu límite de velocidad y compite en carreras rítmicas contra el Rey del Groove.",
+  "description": "Entrena el Moonwalk al compás en cintas 3D, renace para ampliar tu límite de velocidad y vence al Rey del Groove.",
   "start_url": "./index.html",
   "display": "fullscreen",
   "orientation": "landscape",
-  "background_color": "#050816",
+  "background_color": "#040714",
   "theme_color": "#0b1126",
   "lang": "es",
   "categories": [

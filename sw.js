@@ -1,7 +1,12 @@
-const CACHE_NAME = 'moonwalk-rush-3d-v1';
+const CACHE_NAME = 'moonwalk-rush-3d-v2.1';
 const CORE_ASSETS = [
   './',
   './index.html',
+  './css/studio3d.css',
+  './js/state.js',
+  './js/audio.js',
+  './js/engine3d.js',
+  './js/app.js',
   './manifest.json',
   './privacidad.html',
   './icon.svg',
