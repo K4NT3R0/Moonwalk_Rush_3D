@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -24,14 +27,11 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Preparar entorno web, Three.js offline y Capacitor 6 + AdMob 6
-        env:
-          ADMOB_BANNER_ID: ${{ secrets.ADMOB_BANNER_ID }}
-          ADMOB_INTERSTITIAL_ID: ${{ secrets.ADMOB_INTERSTITIAL_ID }}
-          ADMOB_REWARDED_ID: ${{ secrets.ADMOB_REWARDED_ID }}
+      - name: Preparar entorno web, Three.js offline y Capacitor 6 + AdMob 6 (Modo Test para APK)
         run: |
-          mkdir -p www/libs
+          mkdir -p www/libs dist
           cp index.html privacidad.html manifest.json sw.js icon.svg app-ads.txt www/ 2>/dev/null || true
+          cp -r css js www/ 2>/dev/null || true
 
           # Descargar Three.js r128 en local para arranque offline-first instantaneo (0 fallos sin red)
           if [ ! -f www/libs/three.min.js ]; then
@@ -40,17 +40,18 @@ jobs:
               || curl -fsSL https://unpkg.com/three@0.128.0/build/three.min.js -o www/libs/three.min.js
           fi
 
-          # Inyectar IDs reales de unidades AdMob desde GitHub Secrets si estan configurados
+          # REGLA ANTI-TRAFICO NO VALIDO: El APK de pruebas SIEMPRE compila con IDs oficiales de TEST de Google AdMob (cero publicidad real)
           python3 - << 'PYCFG'
-          import os, json
-          cfg = {
-              "bannerId": os.environ.get("ADMOB_BANNER_ID", "").strip(),
-              "interstitialId": os.environ.get("ADMOB_INTERSTITIAL_ID", "").strip(),
-              "rewardedId": os.environ.get("ADMOB_REWARDED_ID", "").strip(),
-              "isTesting": False
+          import json
+          test_cfg = {
+              "bannerId": "ca-app-pub-3940256099942544/6300978111",
+              "interstitialId": "ca-app-pub-3940256099942544/1033173712",
+              "rewardedId": "ca-app-pub-3940256099942544/5224354917",
+              "isTesting": True,
+              "testingDevices": []
           }
           with open("www/admob-config.js", "w", encoding="utf-8") as f:
-              f.write("window.MOONWALK_ADMOB_CONFIG = " + json.dumps(cfg) + ";\n")
+              f.write("window.MOONWALK_ADMOB_CONFIG = " + json.dumps(test_cfg) + ";\n")
           PYCFG
 
           if [ ! -f package.json ]; then
@@ -299,11 +300,8 @@ jobs:
                       count=1
                   )
 
-              app_id = os.environ.get("ADMOB_APP_ID", "").strip()
-              if not app_id or "~" not in app_id:
-                  # Fallback solo para evitar crash de inicio en APK de prueba local si aun no se configuro el secret ADMOB_APP_ID
-                  app_id = "ca-app-pub-3940256099942544~3347511713"
-                  print("::warning::ADMOB_APP_ID no configurado en GitHub Secrets. Configura tu App ID real de AdMob (pub-6672720525194990~XXXXXXXXXX) antes de publicar en Google Play.")
+              # FASE 1 (APK de pruebas): Forzar SIEMPRE el App ID oficial de pruebas de Google AdMob para impedir trafico real en pruebas
+              app_id = "ca-app-pub-3940256099942544~3347511713"
 
               meta_tag = f'<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="{app_id}"/>'
               if "com.google.android.gms.ads.APPLICATION_ID" not in content:
@@ -345,13 +343,13 @@ jobs:
                   g = f.read()
 
               run_num = int(os.environ.get("RUN_NUMBER", "1"))
-              new_vc = 10 + run_num
+              new_vc = 30 + run_num
 
               g = re.sub(r"(?m)^([ \t]*minSdk(?:Version)?[ \t]+).+$", r"\g<1>24", g)
               g = re.sub(r"(?m)^([ \t]*compileSdk(?:Version)?[ \t]+).+$", r"\g<1>36", g)
               g = re.sub(r"(?m)^([ \t]*targetSdk(?:Version)?[ \t]+).+$", r"\g<1>36", g)
               g = re.sub(r"(?m)^([ \t]*versionCode[ \t]+)\d+$", rf"\g<1>{new_vc}", g)
-              g = re.sub(r'(?m)^([ \t]*versionName[ \t]+)"[^"]+"$', rf'\g<1>"1.0.{run_num}"', g)
+              g = re.sub(r'(?m)^([ \t]*versionName[ \t]+)"[^"]+"$', rf'\g<1>"2.1.{run_num}"', g)
 
               g = g.replace(
                   "minifyEnabled false",
@@ -457,7 +455,7 @@ jobs:
                   f.write(xml_content)
           EOF
 
-      - name: Verificar firma permanente PKCS12/JKS y compilar AAB y APK
+      - name: Compilar APK de pruebas (SOLO anuncios TEST) y AAB de Google Play (Anuncios reales)
         id: sign
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -465,6 +463,9 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+          ADMOB_BANNER_ID: ${{ secrets.ADMOB_BANNER_ID }}
+          ADMOB_INTERSTITIAL_ID: ${{ secrets.ADMOB_INTERSTITIAL_ID }}
+          ADMOB_REWARDED_ID: ${{ secrets.ADMOB_REWARDED_ID }}
         run: |
           set +x
           cd android
@@ -515,14 +516,70 @@ jobs:
             export K_ALIAS="${DETECTED_INFO#*|}"
             echo "Firma permanente verificada ($KS_TYPE). Alias detectado: $K_ALIAS"
 
-            if [ -z "$ADMOB_APP_ID" ]; then
-              echo "::warning::ADMOB_APP_ID vacio: recuerda anadir tu App ID real de AdMob en GitHub Secrets antes de subir el AAB a Produccion."
-            fi
+            # FASE 1: Compilar APK instalable de pruebas SIEMPRE con anuncios TEST de Google (ZERO publicidad real)
+            ./gradlew assembleRelease
+            mkdir -p ../dist
+            APP_VER="2.1.${{ github.run_number }}"
+            cp -f app/build/outputs/apk/release/*.apk "../dist/MoonwalkRush3D-v${APP_VER}-APK-Pruebas-TestAds.apk"
 
-            ./gradlew bundleRelease assembleRelease
+            # FASE 2: Inyectar IDs REALES de AdMob UNICAMENTE para el .aab de Google Play (bundleRelease)
+            cd ..
+            python3 - << 'PYPROD'
+          import os, re, json
+
+          app_id = os.environ.get("ADMOB_APP_ID", "").strip()
+          ban_id = os.environ.get("ADMOB_BANNER_ID", "").strip()
+          int_id = os.environ.get("ADMOB_INTERSTITIAL_ID", "").strip()
+          rew_id = os.environ.get("ADMOB_REWARDED_ID", "").strip()
+
+          has_real_app = bool(app_id and "~" in app_id)
+          has_real_units = any("/" in x for x in (ban_id, int_id, rew_id))
+
+          if has_real_app:
+              manifest_path = "android/app/src/main/AndroidManifest.xml"
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  m = f.read()
+              meta_tag = f'<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="{app_id}"/>'
+              m = re.sub(
+                  r'<meta-data[^>]*android:name="com\.google\.android\.gms\.ads\.APPLICATION_ID"[^>]*/>',
+                  meta_tag,
+                  m
+              )
+              with open(manifest_path, "w", encoding="utf-8") as f:
+                  f.write(m)
+          else:
+              print("::warning::ADMOB_APP_ID no configurado en Secrets: el AAB conservara el App ID de pruebas de Google hasta que anadas tus Secrets reales.")
+
+          if has_real_app and has_real_units:
+              prod_cfg = {
+                  "bannerId": ban_id,
+                  "interstitialId": int_id,
+                  "rewardedId": rew_id,
+                  "isTesting": False,
+                  "testingDevices": []
+              }
+              print("Inyectados IDs REALES de AdMob (isTesting: false) EXCLUSIVAMENTE para el AAB de Google Play.")
+          else:
+              prod_cfg = {
+                  "bannerId": "ca-app-pub-3940256099942544/6300978111",
+                  "interstitialId": "ca-app-pub-3940256099942544/1033173712",
+                  "rewardedId": "ca-app-pub-3940256099942544/5224354917",
+                  "isTesting": True,
+                  "testingDevices": []
+              }
+              print("::warning::Faltan Secrets reales de bloques AdMob: el AAB mantiene anuncios de prueba para evitar trafico invalido.")
+
+          with open("www/admob-config.js", "w", encoding="utf-8") as f:
+              f.write("window.MOONWALK_ADMOB_CONFIG = " + json.dumps(prod_cfg) + ";\n")
+          PYPROD
+
+            npx cap copy android
+            cd android
+            ./gradlew bundleRelease
+            cp -f app/build/outputs/bundle/release/*.aab "../dist/MoonwalkRush3D-v${APP_VER}-GooglePlay.aab"
             echo "has_aab=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::Sin KEYSTORE_BASE64 en GitHub Secrets: se compila solo APK de prueba (no se genera AAB de Produccion)."
+            echo "::warning::Sin KEYSTORE_BASE64 en GitHub Secrets: se compila solo APK de pruebas (con anuncios TEST, sin AAB de Produccion)."
             export KS_TYPE="PKCS12"
             export K_ALIAS="$REQ_ALIAS"
             TMP_PASS=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -536,20 +593,23 @@ jobs:
               -storepass:env KS_PASS -keypass:env K_PASS \
               -dname "CN=K4NT3R0, OU=Apps, O=Ediciones Kantero, L=Cadiz, ST=Andalucia, C=ES"
             ./gradlew assembleRelease
+            mkdir -p ../dist
+            APP_VER="2.1.${{ github.run_number }}"
+            cp -f app/build/outputs/apk/release/*.apk "../dist/MoonwalkRush3D-v${APP_VER}-APK-Pruebas-TestAds.apk"
             echo "has_aab=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Subir archivo AAB firmado para Google Play
-        if: steps.sign.outputs.has_aab == 'true'
-        uses: actions/upload-artifact@v4
+      - name: Publicar APK (Test Ads) y AAB (Google Play) en GitHub Releases (sin consumir cuota de Artifacts)
+        uses: softprops/action-gh-release@v2
         with:
-          name: MoonwalkRush3D-AAB
-          path: android/app/build/outputs/bundle/release/*.aab
-          retention-days: 3
-
-      - name: Subir archivo APK instalable para prueba en movil
-        uses: actions/upload-artifact@v4
-        with:
-          name: MoonwalkRush3D-APK
-          path: android/app/build/outputs/apk/release/*.apk
-          retention-days: 3
+          tag_name: v2.1.${{ github.run_number }}
+          name: Moonwalk Rush 3D v2.1.${{ github.run_number }}
+          body: |
+            Compilacion automatica de **Moonwalk Rush 3D** (Ediciones Kantero):
+            - **APK de pruebas (`*-APK-Pruebas-TestAds.apk`):** compilado SIEMPRE con IDs oficiales de prueba de Google AdMob (`isTesting: true`, cero publicidad real).
+            - **AAB de Google Play (`*-GooglePlay.aab`):** firmado con llave permanente y con IDs reales de AdMob (solo se genera cuando `KEYSTORE_BASE64` esta configurado en Secrets).
+            - Optimizado con R8 DEX, SDK 36 y gestion de memoria P90.
+          files: |
+            dist/*.apk
+            dist/*.aab
+          fail_on_unmatched_files: false
